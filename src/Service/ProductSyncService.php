@@ -19,12 +19,6 @@ use Symfony\Contracts\HttpClient\HttpClientInterface;
 class ProductSyncService
 {
     /**
-     * Parents of the batch currently being synced by syncProductBatch, by ID
-     * @var array<string, ProductEntity>
-     */
-    private array $parentMap = [];
-
-    /**
      * @codeCoverageIgnore Simple dependency injection constructor
      */
     public function __construct(
@@ -86,7 +80,6 @@ class ProductSyncService
     {
         $context = Context::createDefaultContext();
         $context->setConsiderInheritance($salesChannelId !== null);
-        $this->parentMap = [];
 
         $criteria = new Criteria();
         $criteria->setOffset($offset);
@@ -103,7 +96,7 @@ class ProductSyncService
             'translations.language.locale',  // Need locale for translation language codes
         ]);
 
-        // Fetch products - Shopware returns parent products by default
+        // The page mixes parents, standalone products and variants
         $productsResult = $this->productRepository->search($criteria, $context);
 
         if ($productsResult->count() === 0) {
@@ -239,14 +232,6 @@ class ProductSyncService
                     'component' => 'product.bulk_sync',
                     'variants' => $variantDetails,
                 ]);
-
-                $this->parentMap = $this->loadParents($allVariants, $context);
-                if ($this->parentMap !== []) {
-                    $this->logger->debug('Parent products loaded separately', [
-                        'component' => 'product.bulk_sync',
-                        'parents_loaded' => count($this->parentMap),
-                    ]);
-                }
             }
         } else {
             $this->logger->warning('No parent products found with variants', [
@@ -275,7 +260,7 @@ class ProductSyncService
                     'type' => 'PARENT',
                 ];
             } else {
-                // Standalone product (no variants) - add to sync list
+                // Standalone product, or a variant listed on this page - add to sync list
                 $allProducts[] = $product;
                 $productDetails[] = [
                     'number' => $product->getProductNumber(),
@@ -337,7 +322,14 @@ class ProductSyncService
         $productArray = $productsToSync;
 
         try {
-            $this->bulkUpsertProducts($productArray, $salesChannelId);
+            // Variants listed on this page may have their parent on another page
+            $parents = $this->loadParents($productArray, $context);
+            $this->logger->debug('Parent products loaded separately', [
+                'component' => 'product.bulk_sync',
+                'parents_loaded' => count($parents),
+            ]);
+
+            $this->bulkUpsertProducts($productArray, $parents, $salesChannelId);
         } catch (\Throwable $t) {
             // Log error but continue
             $this->logger->error('Failed to sync product batch', [
@@ -419,8 +411,9 @@ class ProductSyncService
      * Uses bulk POST endpoint for efficiency
      *
      * @param ProductEntity[] $products
+     * @param array<string, ProductEntity> $parents
      */
-    private function bulkUpsertProducts(array $products, ?string $salesChannelId): void
+    private function bulkUpsertProducts(array $products, array $parents, ?string $salesChannelId): void
     {
         $shopSlug = $this->getShopSlug($salesChannelId);
         $apiUrl = $this->systemConfigService->get('KarlaDelivery.config.apiUrl', $salesChannelId);
@@ -435,7 +428,7 @@ class ProductSyncService
         // buildVariantPayload() is fully defensive and cannot throw
         $variantPayloads = [];
         foreach ($products as $product) {
-            $variantPayloads[] = $this->buildVariantPayload($product, $this->parentMap[$product->getParentId() ?? ''] ?? null);
+            $variantPayloads[] = $this->buildVariantPayload($product, $parents[$product->getParentId() ?? ''] ?? null);
         }
 
         if ($debugMode) {

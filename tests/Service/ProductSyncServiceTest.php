@@ -143,6 +143,53 @@ class ProductSyncServiceTest extends TestCase
         $this->assertTrue($hasMore); // 150 total > 100, so more products exist
     }
 
+    public function testSyncProductBatchLoadsParentOfVariantListedOnPage(): void
+    {
+        // A variant on this page whose parent sits on another page
+        $variant = $this->createMock(ProductEntity::class);
+        $variant->method('getName')->willReturn('Red Variant');
+        $variant->method('getId')->willReturn('variant-id-456');
+        $variant->method('getParentId')->willReturn('parent-id-123');
+        $parent = $this->createMock(ProductEntity::class);
+        $parent->method('getName')->willReturn('Parent Product');
+        $parent->method('getId')->willReturn('parent-id-123');
+
+        $pageResult = $this->createMock(EntitySearchResult::class);
+        $pageResult->method('getElements')->willReturn([$variant]);
+        $pageResult->method('count')->willReturn(1);
+        $parentResult = $this->createMock(EntitySearchResult::class);
+        $parentResult->method('getIterator')->willReturn(new \ArrayIterator([$parent]));
+
+        $this->productRepositoryMock->expects($this->exactly(2))
+            ->method('search')
+            ->willReturnOnConsecutiveCalls($pageResult, $parentResult);
+
+        $this->systemConfigServiceMock->method('get')->willReturnMap([
+            ['KarlaDelivery.config.shopSlug', null, 'test-shop'],
+            ['KarlaDelivery.config.apiUrl', null, 'https://api.test.com'],
+            ['KarlaDelivery.config.apiUsername', null, 'user'],
+            ['KarlaDelivery.config.apiKey', null, 'key'],
+        ]);
+
+        $this->httpClientMock->expects($this->once())
+            ->method('request')
+            ->with(
+                'POST',
+                'https://api.test.com/v1/shops/test-shop/products',
+                $this->callback(function ($options) {
+                    $body = json_decode($options['body'], true);
+
+                    $this->assertSame('Parent Product', $body[0]['title']);
+                    $this->assertSame('Red Variant', $body[0]['variant_title']);
+
+                    return true;
+                })
+            )
+            ->willReturn($this->createMock(ResponseInterface::class));
+
+        $this->service->syncProductBatch(0, 100);
+    }
+
     public function testSyncProductBatchNoMoreProducts(): void
     {
         $productCollection = new ProductCollection([]);
