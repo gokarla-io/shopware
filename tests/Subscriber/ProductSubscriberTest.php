@@ -442,4 +442,44 @@ final class ProductSubscriberTest extends TestCase
         $this->assertContains('VARIANT-001', $loggedVariants);
         $this->assertContains('VARIANT-002', $loggedVariants);
     }
+
+    /**
+     * @covers ::processProductWritten
+     * @covers ::onProductWritten
+     */
+    public function testOnProductWrittenPassesParentForDirectlyWrittenVariant(): void
+    {
+        $parentId = Uuid::randomHex();
+
+        $this->systemConfigServiceMock->method('get')->willReturnMap([
+            ['KarlaDelivery.config.productSyncEnabled', null, true],
+            ['KarlaDelivery.config.shopSlug', null, 'test-shop'],
+            ['KarlaDelivery.config.apiUsername', null, 'user'],
+            ['KarlaDelivery.config.apiKey', null, 'key'],
+            ['KarlaDelivery.config.apiUrl', null, 'https://api.test.com'],
+        ]);
+
+        $variant = $this->createMock(ProductEntity::class);
+        $variant->method('getActive')->willReturn(true);
+        $variant->method('getParentId')->willReturn($parentId);
+        $parent = $this->createMock(ProductEntity::class);
+
+        $searchResult = $this->createMock(EntitySearchResult::class);
+        $searchResult->method('getIterator')->willReturn(new \ArrayIterator([$variant]));
+        $this->productRepositoryMock->method('search')->willReturn($searchResult);
+
+        $this->productSyncServiceMock->expects($this->once())
+            ->method('loadParents')
+            ->with($searchResult)
+            ->willReturn([$parentId => $parent]);
+        $this->productSyncServiceMock->expects($this->once())
+            ->method('upsertProduct')
+            ->with($variant, $parent, null);
+
+        $event = $this->createMock(EntityWrittenEvent::class);
+        $event->method('getContext')->willReturn(Context::createDefaultContext());
+        $event->method('getIds')->willReturn([Uuid::randomHex()]);
+
+        $this->subscriber->onProductWritten($event);
+    }
 }

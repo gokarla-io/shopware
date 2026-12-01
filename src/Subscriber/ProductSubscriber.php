@@ -6,12 +6,14 @@ namespace Karla\Delivery\Subscriber;
 
 use Karla\Delivery\Service\ProductSyncService;
 use Psr\Log\LoggerInterface;
+use Shopware\Core\Content\Product\ProductCollection;
 use Shopware\Core\Content\Product\ProductEntity;
 use Shopware\Core\Content\Product\ProductEvents;
 use Shopware\Core\Framework\DataAbstractionLayer\EntityRepository;
 use Shopware\Core\Framework\DataAbstractionLayer\Event\EntityDeletedEvent;
 use Shopware\Core\Framework\DataAbstractionLayer\Event\EntityWrittenEvent;
 use Shopware\Core\Framework\DataAbstractionLayer\Search\Criteria;
+use Shopware\Core\Framework\DataAbstractionLayer\Search\EntitySearchResult;
 use Shopware\Core\System\SystemConfig\SystemConfigService;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
 
@@ -93,7 +95,9 @@ class ProductSubscriber implements EventSubscriberInterface
                 'translations.language.locale',
             ]);
 
+            /** @var EntitySearchResult<ProductCollection> $products */
             $products = $this->productRepository->search($criteria, $context);
+            $parents = $this->productSyncService->loadParents($products, $context);
 
             /** @var ProductEntity $product */
             foreach ($products as $product) {
@@ -149,7 +153,8 @@ class ProductSubscriber implements EventSubscriberInterface
                     }
                 } else {
                     // Regular product or variant - sync it
-                    $this->productSyncService->upsertProduct($product, null, $salesChannelId);
+                    $parent = $parents[$product->getParentId() ?? ''] ?? null;
+                    $this->productSyncService->upsertProduct($product, $parent, $salesChannelId);
 
                     $this->logger->info('Product synced to Karla', [
                         'component' => 'product.sync',

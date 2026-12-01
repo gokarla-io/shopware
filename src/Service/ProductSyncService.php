@@ -19,13 +19,6 @@ use Symfony\Contracts\HttpClient\HttpClientInterface;
 class ProductSyncService
 {
     /**
-     * Map of parent product IDs to parent ProductEntity objects
-     * Used to avoid reading parent association directly (which Shopware doesn't allow)
-     * @var array<string, ProductEntity>
-     */
-    private array $parentMap = [];
-
-    /**
      * @codeCoverageIgnore Simple dependency injection constructor
      */
     public function __construct(
@@ -87,7 +80,6 @@ class ProductSyncService
     {
         $context = Context::createDefaultContext();
         $context->setConsiderInheritance($salesChannelId !== null);
-        $this->parentMap = [];
 
         $criteria = new Criteria();
         $criteria->setOffset($offset);
@@ -104,7 +96,7 @@ class ProductSyncService
             'translations.language.locale',  // Need locale for translation language codes
         ]);
 
-        // Fetch products - Shopware returns parent products by default
+        // The page mixes parents, standalone products and variants
         $productsResult = $this->productRepository->search($criteria, $context);
 
         if ($productsResult->count() === 0) {
@@ -240,32 +232,6 @@ class ProductSyncService
                     'component' => 'product.bulk_sync',
                     'variants' => $variantDetails,
                 ]);
-
-                // Load parent products separately (Shopware doesn't allow reading parent association directly)
-                $parentIds = array_unique(array_filter(array_map(fn ($v) => $v->getParentId(), $allVariants)));
-                if (count($parentIds) > 0) {
-                    $parentCriteria = new Criteria($parentIds);
-                    $parentCriteria->addAssociations([
-                        'cover.media',
-                    ]);
-
-                    $parentsResult = $this->productRepository->search($parentCriteria, $context);
-
-                    // Create lookup map: parent ID => parent entity
-                    $parentMap = [];
-                    /** @var ProductEntity $parent */
-                    foreach ($parentsResult as $parent) {
-                        $parentMap[$parent->getId()] = $parent;
-                    }
-
-                    $this->logger->debug('Parent products loaded separately', [
-                        'component' => 'product.bulk_sync',
-                        'parents_loaded' => count($parentMap),
-                    ]);
-
-                    // Store parent map for use in buildVariantPayload
-                    $this->parentMap = $parentMap;
-                }
             }
         } else {
             $this->logger->warning('No parent products found with variants', [
@@ -294,7 +260,7 @@ class ProductSyncService
                     'type' => 'PARENT',
                 ];
             } else {
-                // Standalone product (no variants) - add to sync list
+                // Standalone product, or a variant listed on this page - add to sync list
                 $allProducts[] = $product;
                 $productDetails[] = [
                     'number' => $product->getProductNumber(),
@@ -356,7 +322,14 @@ class ProductSyncService
         $productArray = $productsToSync;
 
         try {
-            $this->bulkUpsertProducts($productArray, $salesChannelId);
+            // Variants listed on this page may have their parent on another page
+            $parents = $this->loadParents($productArray, $context);
+            $this->logger->debug('Parent products loaded separately', [
+                'component' => 'product.bulk_sync',
+                'parents_loaded' => count($parents),
+            ]);
+
+            $this->bulkUpsertProducts($productArray, $parents, $salesChannelId);
         } catch (\Throwable $t) {
             // Log error but continue
             $this->logger->error('Failed to sync product batch', [
@@ -393,13 +366,7 @@ class ProductSyncService
                 throw new \RuntimeException('Missing required config (shopSlug or apiUrl)');
             }
 
-            // If a parent was provided, store it in the map for buildVariantPayload to use
-            if ($parent !== null) {
-                $this->parentMap[$parent->getId()] = $parent;
-            }
-
-            // Build variant payload
-            $variantPayload = $this->buildVariantPayload($product);
+            $variantPayload = $this->buildVariantPayload($product, $parent);
 
             $karlaProductId = $variantPayload['product_id'];
             $karlaVariantId = $variantPayload['variant_id'];
@@ -444,8 +411,9 @@ class ProductSyncService
      * Uses bulk POST endpoint for efficiency
      *
      * @param ProductEntity[] $products
+     * @param array<string, ProductEntity> $parents
      */
-    private function bulkUpsertProducts(array $products, ?string $salesChannelId): void
+    private function bulkUpsertProducts(array $products, array $parents, ?string $salesChannelId): void
     {
         $shopSlug = $this->getShopSlug($salesChannelId);
         $apiUrl = $this->systemConfigService->get('KarlaDelivery.config.apiUrl', $salesChannelId);
@@ -460,7 +428,7 @@ class ProductSyncService
         // buildVariantPayload() is fully defensive and cannot throw
         $variantPayloads = [];
         foreach ($products as $product) {
-            $variantPayloads[] = $this->buildVariantPayload($product);
+            $variantPayloads[] = $this->buildVariantPayload($product, $parents[$product->getParentId() ?? ''] ?? null);
         }
 
         if ($debugMode) {
@@ -476,9 +444,39 @@ class ProductSyncService
     }
 
     /**
+     * Load the parents of the given products in one query, keyed by ID.
+     * Shopware doesn't allow reading the parent association directly.
+     *
+     * @param iterable<ProductEntity> $products
+     * @return array<string, ProductEntity>
+     */
+    public function loadParents(iterable $products, Context $context): array
+    {
+        $parentIds = [];
+        foreach ($products as $product) {
+            $parentIds[] = $product->getParentId();
+        }
+        $parentIds = array_values(array_unique(array_filter($parentIds)));
+        if ($parentIds === []) {
+            return [];
+        }
+
+        $criteria = new Criteria($parentIds);
+        $criteria->addAssociation('cover.media');
+
+        $parents = [];
+        /** @var ProductEntity $parent */
+        foreach ($this->productRepository->search($criteria, $context) as $parent) {
+            $parents[$parent->getId()] = $parent;
+        }
+
+        return $parents;
+    }
+
+    /**
      * Build product variant payload for Karla API
      */
-    private function buildVariantPayload(ProductEntity $product): array
+    private function buildVariantPayload(ProductEntity $product, ?ProductEntity $parent): array
     {
         // Determine product_id and variant_id
         // For Shopware: parent ID is the container, product ID is the variant
@@ -488,11 +486,9 @@ class ProductSyncService
         $karlaProductId = $parentId ?? $productId;  // Use parent if exists, else self
         $karlaVariantId = $productId;  // The actual variant/product ID
 
-        // Get parent product if this is a variant (from our pre-loaded map)
-        $parent = $parentId && isset($this->parentMap[$parentId]) ? $this->parentMap[$parentId] : null;
-
         // For variants: title = parent name, variant_title = variant name
         // For standalone products: title = product name, variant_title = null
+        // A variant without its parent falls back to its own name: the API rejects a null title
         $variantName = $product->getName();
         if (empty($variantName)) {
             $variantName = $product->getProductNumber() ?: 'Unknown Product';
@@ -504,6 +500,12 @@ class ProductSyncService
             if (empty($parentName)) {
                 $parentName = $parent->getProductNumber() ?: 'Unknown Product';
             }
+        } elseif ($parentId !== null) {
+            $this->logger->warning('Variant synced without its parent, using its own name as title', [
+                'component' => 'product.sync',
+                'product_id' => $productId,
+                'parent_id' => $parentId,
+            ]);
         }
 
         // Determine price: try variant price first, then parent price
@@ -518,7 +520,7 @@ class ProductSyncService
         $payload = [
             'product_id' => $karlaProductId,
             'variant_id' => $karlaVariantId,
-            'title' => $parentId ? $parentName : $variantName,  // Parent name for variants, own name for standalone
+            'title' => $parentName ?? $variantName,
             'variant_title' => $parentId ? $variantName : null,  // Variant name if it's a variant, null otherwise
             'price' => $price,
             'sku' => $product->getProductNumber(),
