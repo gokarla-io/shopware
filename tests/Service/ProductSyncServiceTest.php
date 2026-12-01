@@ -11,6 +11,7 @@ use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 use Shopware\Core\Content\Product\ProductCollection;
 use Shopware\Core\Content\Product\ProductEntity;
+use Shopware\Core\Framework\Context;
 use Shopware\Core\Framework\DataAbstractionLayer\EntityRepository;
 use Shopware\Core\Framework\DataAbstractionLayer\Search\Criteria;
 use Shopware\Core\Framework\DataAbstractionLayer\Search\EntitySearchResult;
@@ -327,6 +328,78 @@ class ProductSyncServiceTest extends TestCase
 
         // Pass parent entity explicitly
         $this->service->upsertProduct($product, $parentProduct);
+    }
+
+    public function testUpsertProductVariantWithoutLoadedParentFallsBackToVariantName(): void
+    {
+        $product = $this->createMock(ProductEntity::class);
+        $product->method('getName')->willReturn('Red Variant');
+        $product->method('getId')->willReturn('variant-id-456');
+        $product->method('getParentId')->willReturn('parent-id-123');
+
+        $this->loggerMock->expects($this->once())
+            ->method('warning')
+            ->with('Variant synced without its parent, using its own name as title', [
+                'component' => 'product.sync',
+                'product_id' => 'variant-id-456',
+                'parent_id' => 'parent-id-123',
+            ]);
+
+        $this->systemConfigServiceMock->method('get')->willReturnMap([
+            ['KarlaDelivery.config.shopSlug', null, 'test-shop'],
+            ['KarlaDelivery.config.apiUrl', null, 'https://api.test.com'],
+            ['KarlaDelivery.config.apiUsername', null, 'user'],
+            ['KarlaDelivery.config.apiKey', null, 'key'],
+        ]);
+
+        $this->httpClientMock->expects($this->once())
+            ->method('request')
+            ->with(
+                'PUT',
+                'https://api.test.com/v1/shops/test-shop/products/parent-id-123/variants/variant-id-456',
+                $this->callback(function ($options) {
+                    $body = json_decode($options['body'], true);
+
+                    $this->assertSame('Red Variant', $body['title']);
+                    $this->assertSame('Red Variant', $body['variant_title']);
+
+                    return true;
+                })
+            )
+            ->willReturn($this->createMock(ResponseInterface::class));
+
+        $this->service->upsertProduct($product);
+    }
+
+    public function testLoadParentsKeysParentsById(): void
+    {
+        $variant = $this->createMock(ProductEntity::class);
+        $variant->method('getParentId')->willReturn('parent-id-123');
+        $sibling = $this->createMock(ProductEntity::class);
+        $sibling->method('getParentId')->willReturn('parent-id-123');
+        $parent = $this->createMock(ProductEntity::class);
+        $parent->method('getId')->willReturn('parent-id-123');
+
+        $searchResult = $this->createMock(EntitySearchResult::class);
+        $searchResult->method('getIterator')->willReturn(new \ArrayIterator([$parent]));
+        $this->productRepositoryMock->expects($this->once())
+            ->method('search')
+            ->with($this->callback(fn (Criteria $criteria) => $criteria->getIds() === ['parent-id-123']
+                && $criteria->hasAssociation('cover')))
+            ->willReturn($searchResult);
+
+        $parents = $this->service->loadParents([$variant, $sibling], Context::createDefaultContext());
+
+        $this->assertSame(['parent-id-123' => $parent], $parents);
+    }
+
+    public function testLoadParentsSkipsQueryWithoutVariants(): void
+    {
+        $this->productRepositoryMock->expects($this->never())->method('search');
+
+        $parents = $this->service->loadParents([$this->createMock(ProductEntity::class)], Context::createDefaultContext());
+
+        $this->assertSame([], $parents);
     }
 
     public function testUpsertProductVariantWithParentImageFallback(): void
