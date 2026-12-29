@@ -6,6 +6,7 @@ namespace Karla\Delivery\Tests\Service;
 
 use Doctrine\DBAL\Connection;
 use Karla\Delivery\Service\ProductSyncService;
+use Karla\Delivery\Tests\Support\ConfigBuilder;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
@@ -15,6 +16,7 @@ use Shopware\Core\Framework\Context;
 use Shopware\Core\Framework\DataAbstractionLayer\EntityRepository;
 use Shopware\Core\Framework\DataAbstractionLayer\Search\Criteria;
 use Shopware\Core\Framework\DataAbstractionLayer\Search\EntitySearchResult;
+use Shopware\Core\Framework\Uuid\Uuid;
 use Shopware\Core\System\SystemConfig\SystemConfigService;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
 use Symfony\Contracts\HttpClient\ResponseInterface;
@@ -625,13 +627,14 @@ class ProductSyncServiceTest extends TestCase
                     $this->assertEquals(99.99, $body['price']);
                     $this->assertEquals('PROD-FULL', $body['sku']);
                     $this->assertEquals('https://example.com/image.jpg', $body['image_url']);
+                    $this->assertEquals('https://shop.test/full', $body['product_url']);
 
                     return true;
                 })
             )
             ->willReturn($response);
 
-        $this->service->upsertProduct($product);
+        $this->service->upsertProduct($product, null, null, 'https://shop.test/full');
     }
 
     public function testDeleteProduct(): void
@@ -1573,5 +1576,153 @@ class ProductSyncServiceTest extends TestCase
 
         // Assert - should return TRUE because (0 + 100) < 200
         $this->assertTrue($hasMore, 'Should continue to next batch even though nothing was synced');
+    }
+
+    public function testResolveProductUrlsUsesOneLookupForTheWholeBatch(): void
+    {
+        $channel = Uuid::randomHex();
+        $language = Uuid::randomHex();
+        [$standalone, $ownUrl, $parentUrl, $noPath, $hidden, $parent] = array_map(static fn () => Uuid::randomHex(), range(1, 6));
+        $this->storefrontDomains([$channel, 'https://shop.test/de/', $language], [$channel, 'http://shop.test', $language]);
+
+        $this->connectionMock->expects($this->once())
+            ->method('fetchAllKeyValue')
+            ->with($this->anything(), $this->callback(function (array $params) use ($channel, $language, $standalone, $parent): bool {
+                $this->assertSame(hex2bin($channel), $params['channel']);
+                $this->assertSame(hex2bin($language), $params['language']);
+                $this->assertCount(6, $params['ids']);
+                $this->assertContains(hex2bin($standalone), $params['ids']);
+                $this->assertContains(hex2bin($parent), $params['ids']);
+
+                return true;
+            }))
+            ->willReturn([
+                $standalone => 'Standalone/P1',
+                $ownUrl => 'Parent/Red/P2.1',
+                $parentUrl => null,
+                $noPath => null,
+                $parent => 'Parent/P2',
+            ]);
+
+        $urls = $this->service->resolveProductUrls([
+            $this->product($standalone),
+            $this->product($ownUrl, $parent),
+            $this->product($parentUrl, $parent),
+            $this->product($noPath),
+            $this->product($hidden),
+        ], null);
+
+        $this->assertSame([
+            $standalone => 'https://shop.test/de/Standalone/P1',
+            $ownUrl => 'https://shop.test/de/Parent/Red/P2.1',
+            $parentUrl => 'https://shop.test/de/Parent/P2',
+            $noPath => 'https://shop.test/de/detail/' . $noPath,
+        ], $urls);
+    }
+
+    public function testResolveProductUrlsSkipsLookupWithoutProducts(): void
+    {
+        $this->connectionMock->expects($this->never())->method($this->anything());
+
+        $this->assertSame([], $this->service->resolveProductUrls([], null));
+    }
+
+    public function testResolveProductUrlsSendsNoLinkWithoutStorefrontDomain(): void
+    {
+        $this->storefrontDomains();
+        $this->connectionMock->expects($this->never())->method('fetchAllKeyValue');
+
+        $this->assertSame([], $this->service->resolveProductUrls([$this->product(Uuid::randomHex())], null));
+    }
+
+    public function testResolveProductUrlsSendsNoLinkWithSeveralStorefrontsAndNoneConfigured(): void
+    {
+        $this->storefrontDomains(
+            [Uuid::randomHex(), 'https://one.test', Uuid::randomHex()],
+            [Uuid::randomHex(), 'https://two.test', Uuid::randomHex()]
+        );
+        $this->connectionMock->expects($this->never())->method('fetchAllKeyValue');
+
+        $this->assertSame([], $this->service->resolveProductUrls([$this->product(Uuid::randomHex())], null));
+    }
+
+    public function testResolveProductUrlsUsesTheDomainOfTheSyncedChannel(): void
+    {
+        [$one, $two, $headless, $other, $language, $product] = array_map(static fn () => Uuid::randomHex(), range(1, 6));
+        $this->systemConfigServiceMock->method('get')->willReturnMap([
+            ['KarlaDelivery.config.salesChannelMapping', null, "$one:shop-one,$two:shop-two,$headless:shop-two,$other:shop-three"],
+        ]);
+        $this->storefrontDomains([$one, 'https://one.test', $language], [$two, 'https://two.test', $language]);
+        $this->connectionMock->method('fetchAllKeyValue')->willReturn([$product => 'Product/P1']);
+        $products = [$this->product($product)];
+
+        $this->assertSame([$product => 'https://one.test/Product/P1'], $this->service->resolveProductUrls($products, $one));
+        $this->assertSame([$product => 'https://two.test/Product/P1'], $this->service->resolveProductUrls($products, $two));
+        // A channel without its own storefront must not clear the link its Karla shop gets from the storefront
+        $this->assertSame([$product => 'https://two.test/Product/P1'], $this->service->resolveProductUrls($products, $headless));
+        $this->assertSame([], $this->service->resolveProductUrls($products, $other));
+    }
+
+    public function testSyncProductBatchSendsProductUrl(): void
+    {
+        $id = Uuid::randomHex();
+        $this->singleProductBatch($id);
+        $this->storefrontDomains([Uuid::randomHex(), 'https://shop.test', Uuid::randomHex()]);
+        $this->connectionMock->method('fetchAllKeyValue')->willReturn([$id => 'Product/P1']);
+
+        $this->httpClientMock->expects($this->once())
+            ->method('request')
+            ->with('POST', $this->anything(), $this->callback(
+                static fn (array $options): bool => json_decode($options['body'], true)[0]['product_url'] === 'https://shop.test/Product/P1'
+            ))
+            ->willReturn($this->createMock(ResponseInterface::class));
+
+        $this->service->syncProductBatch(0, 100);
+    }
+
+    public function testSyncProductBatchSkipsWriteAndContinuesWhenLinkLookupFails(): void
+    {
+        $this->singleProductBatch(Uuid::randomHex());
+        $this->connectionMock->method('fetchAllNumeric')->willThrowException(new \RuntimeException('Lookup failed'));
+
+        $this->httpClientMock->expects($this->never())->method('request');
+        $this->loggerMock->expects($this->once())
+            ->method('error')
+            ->with('Failed to sync product batch', $this->callback(
+                static fn (array $context): bool => $context['error'] === 'Lookup failed'
+            ));
+
+        $this->assertTrue($this->service->syncProductBatch(0, 100));
+    }
+
+    private function product(string $id, ?string $parentId = null): ProductEntity
+    {
+        $product = new ProductEntity();
+        $product->setId($id);
+        $product->setParentId($parentId);
+        $product->setProductNumber('SKU');
+        $product->setName('Product');
+        $product->setChildCount(0);
+
+        return $product;
+    }
+
+    /** @param array{string, string, string} ...$rows Channel ID, URL and language ID, best domain first */
+    private function storefrontDomains(array ...$rows): void
+    {
+        $this->connectionMock->method('fetchAllNumeric')->willReturn($rows);
+    }
+
+    /** One standalone product on the page, with a second page to follow. */
+    private function singleProductBatch(string $productId): void
+    {
+        // Channels without own values inherit the global ones
+        $config = array_column(ConfigBuilder::create()->buildMap(), 2, 0);
+        $this->systemConfigServiceMock->method('get')->willReturnCallback(static fn (string $key) => $config[$key] ?? null);
+        $result = $this->createMock(EntitySearchResult::class);
+        $result->method('getElements')->willReturn([$this->product($productId)]);
+        $result->method('count')->willReturn(1);
+        $result->method('getTotal')->willReturn(150);
+        $this->productRepositoryMock->method('search')->willReturn($result);
     }
 }

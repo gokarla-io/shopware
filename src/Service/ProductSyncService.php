@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Karla\Delivery\Service;
 
+use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\DBAL\Connection;
 use Psr\Log\LoggerInterface;
 use Shopware\Core\Content\Product\ProductEntity;
@@ -329,7 +330,10 @@ class ProductSyncService
                 'parents_loaded' => count($parents),
             ]);
 
-            $this->bulkUpsertProducts($productArray, $parents, $salesChannelId);
+            // Throws on a failed lookup, which skips the batch
+            $productUrls = $this->resolveProductUrls($productArray, $salesChannelId);
+
+            $this->bulkUpsertProducts($productArray, $parents, $productUrls, $salesChannelId);
         } catch (\Throwable $t) {
             // Log error but continue
             $this->logger->error('Failed to sync product batch', [
@@ -353,9 +357,14 @@ class ProductSyncService
      *
      * @param ProductEntity $product The product/variant to sync
      * @param ProductEntity|null $parent Optional parent product (if syncing a variant)
+     * @param string|null $productUrl Link from resolveProductUrls(); null clears the link stored in Karla
      */
-    public function upsertProduct(ProductEntity $product, ?ProductEntity $parent = null, ?string $salesChannelId = null): void
-    {
+    public function upsertProduct(
+        ProductEntity $product,
+        ?ProductEntity $parent = null,
+        ?string $salesChannelId = null,
+        ?string $productUrl = null
+    ): void {
         try {
             $shopSlug = $this->getShopSlug($salesChannelId);
             $apiUrl = $this->systemConfigService->get('KarlaDelivery.config.apiUrl', $salesChannelId);
@@ -366,7 +375,7 @@ class ProductSyncService
                 throw new \RuntimeException('Missing required config (shopSlug or apiUrl)');
             }
 
-            $variantPayload = $this->buildVariantPayload($product, $parent);
+            $variantPayload = $this->buildVariantPayload($product, $parent, $productUrl);
 
             $karlaProductId = $variantPayload['product_id'];
             $karlaVariantId = $variantPayload['variant_id'];
@@ -412,8 +421,9 @@ class ProductSyncService
      *
      * @param ProductEntity[] $products
      * @param array<string, ProductEntity> $parents
+     * @param array<string, string> $productUrls
      */
-    private function bulkUpsertProducts(array $products, array $parents, ?string $salesChannelId): void
+    private function bulkUpsertProducts(array $products, array $parents, array $productUrls, ?string $salesChannelId): void
     {
         $shopSlug = $this->getShopSlug($salesChannelId);
         $apiUrl = $this->systemConfigService->get('KarlaDelivery.config.apiUrl', $salesChannelId);
@@ -428,7 +438,11 @@ class ProductSyncService
         // buildVariantPayload() is fully defensive and cannot throw
         $variantPayloads = [];
         foreach ($products as $product) {
-            $variantPayloads[] = $this->buildVariantPayload($product, $parents[$product->getParentId() ?? ''] ?? null);
+            $variantPayloads[] = $this->buildVariantPayload(
+                $product,
+                $parents[$product->getParentId() ?? ''] ?? null,
+                $productUrls[$product->getId()] ?? null
+            );
         }
 
         if ($debugMode) {
@@ -474,9 +488,101 @@ class ProductSyncService
     }
 
     /**
+     * Resolve the storefront links of the given products with one lookup, keyed by product ID.
+     * Products without a page in the storefront are left out. A failed query throws, so that callers
+     * skip the write: Karla overwrites the stored link even when product_url is null or left out.
+     *
+     * @param iterable<ProductEntity> $products
+     * @return array<string, string>
+     */
+    public function resolveProductUrls(iterable $products, ?string $salesChannelId): array
+    {
+        $parentIds = [];
+        foreach ($products as $product) {
+            $parentIds[$product->getId()] = $product->getParentId();
+        }
+        $domain = $parentIds === [] ? null : $this->resolveStorefrontDomain($salesChannelId);
+        if ($domain === null) {
+            return [];
+        }
+        [$channelId, $domainUrl, $languageId] = $domain;
+
+        $ids = array_unique(array_filter([...array_keys($parentIds), ...array_values($parentIds)]));
+        // Paths shared by all channels have no channel ID. They sort first, so the channel's own path wins.
+        /** @var array<string, string|null> $paths */
+        $paths = $this->connection->fetchAllKeyValue(
+            "SELECT LOWER(HEX(p.id)), s.seo_path_info
+             FROM product p
+             LEFT JOIN seo_url s ON s.foreign_key = p.id AND s.route_name = 'frontend.detail.page'
+                AND s.language_id = :language AND (s.sales_channel_id = :channel OR s.sales_channel_id IS NULL)
+                AND s.is_canonical = 1 AND s.is_deleted = 0
+             WHERE p.id IN (:ids) AND p.version_id = :version AND EXISTS (
+                SELECT 1 FROM product_visibility v
+                WHERE v.product_id = COALESCE(p.visibilities, p.parent_id, p.id)
+                    AND v.product_version_id = p.version_id AND v.sales_channel_id = :channel
+             )
+             ORDER BY s.sales_channel_id",
+            [
+                'ids' => Uuid::fromHexToBytesList($ids),
+                'version' => Uuid::fromHexToBytes(Defaults::LIVE_VERSION),
+                'channel' => Uuid::fromHexToBytes($channelId),
+                'language' => Uuid::fromHexToBytes($languageId),
+            ],
+            ['ids' => ArrayParameterType::BINARY]
+        );
+
+        $urls = [];
+        foreach (array_intersect_key($parentIds, $paths) as $id => $parentId) {
+            // Shopware creates SEO paths after the product is written; its technical path works right away
+            $urls[$id] = rtrim($domainUrl, '/') . '/' . ($paths[$id] ?? $paths[$parentId ?? ''] ?? 'detail/' . $id);
+        }
+
+        return $urls;
+    }
+
+    /**
+     * Find the storefront domain for product links: the synced sales channel's own domain, or the
+     * domain of the only storefront that belongs to the same Karla shop. Prefers the channel's
+     * default language, then HTTPS. Null when there is no storefront or the choice is ambiguous.
+     *
+     * @return array{string, string, string}|null Channel ID, URL and language ID
+     */
+    private function resolveStorefrontDomain(?string $salesChannelId): ?array
+    {
+        /** @var list<array{string, string, string}> $rows */
+        $rows = $this->connection->fetchAllNumeric(
+            "SELECT LOWER(HEX(c.id)), d.url, LOWER(HEX(d.language_id))
+             FROM sales_channel c
+             JOIN sales_channel_domain d ON d.sales_channel_id = c.id
+             WHERE c.active = 1 AND c.type_id = ?
+             ORDER BY d.language_id = c.language_id DESC, d.url LIKE 'https://%' DESC, d.url",
+            [Uuid::fromHexToBytes(Defaults::SALES_CHANNEL_TYPE_STOREFRONT)]
+        );
+
+        $shopSlug = $this->getShopSlug($salesChannelId);
+        $domains = [];
+        foreach ($rows as $row) {
+            if ($this->getShopSlug($row[0]) === $shopSlug) {
+                $domains[$row[0]] ??= $row;
+            }
+        }
+
+        $domain = $domains[$salesChannelId ?? ''] ?? (count($domains) === 1 ? reset($domains) : null);
+        if ($domain === null) {
+            $this->logger->info('No unambiguous storefront domain, syncing products without link', [
+                'component' => 'product.sync',
+                'sales_channel_id' => $salesChannelId,
+                'storefronts_found' => count($domains),
+            ]);
+        }
+
+        return $domain;
+    }
+
+    /**
      * Build product variant payload for Karla API
      */
-    private function buildVariantPayload(ProductEntity $product, ?ProductEntity $parent): array
+    private function buildVariantPayload(ProductEntity $product, ?ProductEntity $parent, ?string $productUrl): array
     {
         // Determine product_id and variant_id
         // For Shopware: parent ID is the container, product ID is the variant
@@ -524,7 +630,7 @@ class ProductSyncService
             'variant_title' => $parentId ? $variantName : null,  // Variant name if it's a variant, null otherwise
             'price' => $price,
             'sku' => $product->getProductNumber(),
-            'product_url' => null,  // Shopware doesn't expose product URLs in entity
+            'product_url' => $productUrl,
         ];
 
         // Add cover image if available

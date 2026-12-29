@@ -98,6 +98,7 @@ class ProductSubscriber implements EventSubscriberInterface
             /** @var EntitySearchResult<ProductCollection> $products */
             $products = $this->productRepository->search($criteria, $context);
             $parents = $this->productSyncService->loadParents($products, $context);
+            $productUrls = $this->productSyncService->resolveProductUrls($products, $salesChannelId);
 
             /** @var ProductEntity $product */
             foreach ($products as $product) {
@@ -132,6 +133,7 @@ class ProductSubscriber implements EventSubscriberInterface
                         'translations.language.locale',
                     ]);
 
+                    /** @var EntitySearchResult<ProductCollection> $variants */
                     $variants = $this->productRepository->search($variantCriteria, $context);
 
                     $this->logger->debug('Found variants for parent', [
@@ -140,10 +142,12 @@ class ProductSubscriber implements EventSubscriberInterface
                         'variants_found' => $variants->count(),
                     ]);
 
+                    $variantUrls = $this->productSyncService->resolveProductUrls($variants, $salesChannelId);
+
                     // Sync each variant with the parent entity
                     /** @var ProductEntity $variant */
                     foreach ($variants as $variant) {
-                        $this->productSyncService->upsertProduct($variant, $product, $salesChannelId);
+                        $this->productSyncService->upsertProduct($variant, $product, $salesChannelId, $variantUrls[$variant->getId()] ?? null);
 
                         $this->logger->info('Variant synced to Karla', [
                             'component' => 'product.sync',
@@ -154,7 +158,7 @@ class ProductSubscriber implements EventSubscriberInterface
                 } else {
                     // Regular product or variant - sync it
                     $parent = $parents[$product->getParentId() ?? ''] ?? null;
-                    $this->productSyncService->upsertProduct($product, $parent, $salesChannelId);
+                    $this->productSyncService->upsertProduct($product, $parent, $salesChannelId, $productUrls[$product->getId()] ?? null);
 
                     $this->logger->info('Product synced to Karla', [
                         'component' => 'product.sync',

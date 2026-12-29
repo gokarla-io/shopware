@@ -9,12 +9,14 @@ use Karla\Delivery\Subscriber\ProductSubscriber;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
+use Shopware\Core\Content\Product\ProductCollection;
 use Shopware\Core\Content\Product\ProductEntity;
 use Shopware\Core\Content\Product\ProductEvents;
 use Shopware\Core\Framework\Context;
 use Shopware\Core\Framework\DataAbstractionLayer\EntityRepository;
 use Shopware\Core\Framework\DataAbstractionLayer\Event\EntityDeletedEvent;
 use Shopware\Core\Framework\DataAbstractionLayer\Event\EntityWrittenEvent;
+use Shopware\Core\Framework\DataAbstractionLayer\Search\Criteria;
 use Shopware\Core\Framework\DataAbstractionLayer\Search\EntitySearchResult;
 use Shopware\Core\Framework\Uuid\Uuid;
 use Shopware\Core\System\SystemConfig\SystemConfigService;
@@ -480,6 +482,80 @@ final class ProductSubscriberTest extends TestCase
         $event->method('getContext')->willReturn(Context::createDefaultContext());
         $event->method('getIds')->willReturn([Uuid::randomHex()]);
 
+        $this->subscriber->onProductWritten($event);
+    }
+
+    /**
+     * @covers ::processProductWritten
+     */
+    public function testOnProductWrittenResolvesLinksOncePerWriteAndPassesThemOn(): void
+    {
+        $this->systemConfigServiceMock->method('get')->willReturn('configured');
+        $parentId = Uuid::randomHex();
+        $products = [];
+        foreach (['standalone' => null, 'parent' => null, 'red' => $parentId, 'blue' => $parentId] as $name => $parent) {
+            $product = new ProductEntity();
+            $product->setId($name === 'parent' ? $parentId : $name);
+            $product->setParentId($parent);
+            $product->setProductNumber($name);
+            $product->setName($name);
+            $product->setActive(true);
+            $product->setChildCount($name === 'parent' ? 2 : 0);
+            $products[$name] = $product;
+        }
+        $context = Context::createDefaultContext();
+        $result = static fn (ProductEntity ...$found) => new EntitySearchResult('product', count($found), new ProductCollection($found), null, new Criteria(), $context);
+        $this->productRepositoryMock->method('search')->willReturnOnConsecutiveCalls(
+            $result($products['standalone'], $products['parent']),
+            $result($products['red'], $products['blue'])
+        );
+
+        // One lookup for the written products, one for all variants of the written parent
+        $this->productSyncServiceMock->expects($this->exactly(2))
+            ->method('resolveProductUrls')
+            ->willReturnOnConsecutiveCalls(['standalone' => 'https://shop.test/standalone'], ['red' => 'https://shop.test/red']);
+        $sent = [];
+        $this->productSyncServiceMock->method('upsertProduct')->willReturnCallback(
+            static function (ProductEntity $product, ?ProductEntity $parent, ?string $channel, ?string $url) use (&$sent): void {
+                $sent[$product->getId()] = $url;
+            }
+        );
+
+        $event = $this->createMock(EntityWrittenEvent::class);
+        $event->method('getContext')->willReturn($context);
+        $event->method('getIds')->willReturn(['standalone', $parentId]);
+        $this->subscriber->onProductWritten($event);
+
+        $this->assertSame([
+            'standalone' => 'https://shop.test/standalone',
+            'red' => 'https://shop.test/red',
+            'blue' => null,
+        ], $sent);
+    }
+
+    /**
+     * @covers ::processProductWritten
+     */
+    public function testOnProductWrittenSkipsWriteWhenLinkLookupFails(): void
+    {
+        $this->systemConfigServiceMock->method('get')->willReturn('configured');
+        $product = $this->createMock(ProductEntity::class);
+        $product->method('getActive')->willReturn(true);
+        $searchResult = $this->createMock(EntitySearchResult::class);
+        $searchResult->method('getIterator')->willReturn(new \ArrayIterator([$product]));
+        $this->productRepositoryMock->method('search')->willReturn($searchResult);
+        $this->productSyncServiceMock->method('resolveProductUrls')->willThrowException(new \RuntimeException('Lookup failed'));
+
+        $this->productSyncServiceMock->expects($this->never())->method('upsertProduct');
+        $this->loggerMock->expects($this->once())
+            ->method('error')
+            ->with('Unexpected error during product sync', $this->callback(
+                static fn (array $context): bool => $context['error'] === 'Lookup failed'
+            ));
+
+        $event = $this->createMock(EntityWrittenEvent::class);
+        $event->method('getContext')->willReturn(Context::createDefaultContext());
+        $event->method('getIds')->willReturn([Uuid::randomHex()]);
         $this->subscriber->onProductWritten($event);
     }
 }
